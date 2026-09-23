@@ -234,6 +234,96 @@ class TestBuildClaudeWindows(unittest.TestCase):
 # Credential reading (temp CLAUDE_CONFIG_DIR, no real secrets)
 # --------------------------------------------------------------------------- #
 
+class TestAccounts(unittest.TestCase):
+    """cswap multi-account discovery + per-account cached-usage reads (temp dirs)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self._p = mock.patch.object(um, "claude_swap_backup_root", return_value=self.root)
+        self._p.start()
+
+    def tearDown(self):
+        self._p.stop()
+        self.tmp.cleanup()
+
+    def _seq(self, obj):
+        (self.root / "sequence.json").write_text(json.dumps(obj), encoding="utf-8")
+
+    def test_no_cswap_is_empty(self):
+        self.assertEqual(um.read_claude_accounts(), [])
+
+    def test_bad_sequence_is_empty(self):
+        (self.root / "sequence.json").write_text("{not json", encoding="utf-8")
+        self.assertEqual(um.read_claude_accounts(), [])
+
+    def test_parses_order_and_active(self):
+        self._seq({
+            "activeAccountNumber": 3,
+            "sequence": [1, 2, 3],
+            "accounts": {
+                "1": {"email": "a@x.com"},
+                "2": {"email": "b@x.com"},
+                "3": {"email": "c@x.com"},
+            },
+        })
+        accts = um.read_claude_accounts()
+        self.assertEqual([a["email"] for a in accts], ["a@x.com", "b@x.com", "c@x.com"])
+        self.assertEqual([a["slot"] for a in accts], [1, 2, 3])
+        self.assertEqual([a["active"] for a in accts], [False, False, True])
+
+    def test_active_slot_read_live(self):
+        self._seq({"activeAccountNumber": 1, "sequence": [1, 2, 3],
+                   "accounts": {"1": {"email": "a@x.com"}}})
+        self.assertEqual(um.read_claude_active_slot(), 1)
+        # A switch is picked up on the next read, not frozen at startup.
+        self._seq({"activeAccountNumber": 3, "sequence": [1, 2, 3],
+                   "accounts": {"3": {"email": "c@x.com"}}})
+        self.assertEqual(um.read_claude_active_slot(), 3)
+
+    def test_active_slot_none_when_absent_or_bad(self):
+        self.assertIsNone(um.read_claude_active_slot())
+        (self.root / "sequence.json").write_text("{not json", encoding="utf-8")
+        self.assertIsNone(um.read_claude_active_slot())
+
+    def _cache(self, obj):
+        cache = self.root / "cache"
+        cache.mkdir(exist_ok=True)
+        (cache / "usage.json").write_text(json.dumps(obj), encoding="utf-8")
+
+    def test_build_windows_from_cswap(self):
+        lg = {"five_hour": {"pct": 5.0},
+              "seven_day": {"pct": 45.0, "resets_at": "2026-09-23T20:00:00+00:00"},
+              "scoped": [{"name": "Fable", "pct": 83.0}]}
+        w = um.build_windows_from_cswap(lg)
+        self.assertEqual([x["name"] for x in w], ["5-hour", "Weekly", "Fable"])
+        self.assertEqual(w[1]["pct"], 45.0)
+        self.assertEqual(w[2]["pct"], 83.0)
+        self.assertIsNotNone(w[1]["reset_dt"])
+
+    def test_cached_usage_reads_numbers(self):
+        self._cache({"schemaVersion": 2, "accounts": {"2": {
+            "email": "b@x.com", "fetchedAt": 1790000000,
+            "lastGood": {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 70.0},
+                         "scoped": [{"name": "Fable", "pct": 64.0}]}}}})
+        out = um.read_account_cached_usage({"slot": 2, "email": "b@x.com", "active": False})
+        self.assertEqual([w["name"] for w in out["windows"]], ["5-hour", "Weekly", "Fable"])
+        self.assertEqual(out["windows"][1]["pct"], 70.0)
+        self.assertIsNotNone(out["at"])
+
+    def test_cached_usage_missing_raises(self):
+        with self.assertRaises(um.UsageError) as cm:
+            um.read_account_cached_usage({"slot": 2, "email": "b@x.com", "active": False})
+        self.assertEqual(cm.exception.kind, "nodata")
+
+    def test_cached_usage_identity_mismatch(self):
+        self._cache({"schemaVersion": 2, "accounts": {"2": {
+            "email": "someone-else@x.com", "fetchedAt": 1790000000,
+            "lastGood": {"seven_day": {"pct": 70.0}}}}})
+        with self.assertRaises(um.UsageError):
+            um.read_account_cached_usage({"slot": 2, "email": "b@x.com", "active": False})
+
+
 class TestReadClaudeOauth(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

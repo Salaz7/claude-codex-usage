@@ -59,8 +59,12 @@ USER_AGENT = "usage-monitor/1.0 (+local)"
 # that; the 429 recovery policy below handles the rest. Countdown timers still
 # tick live every second regardless. Both are overridable in config.json.
 DEFAULT_CLAUDE_POLL = 180
+DEFAULT_ALT_POLL = 30  # non-active accounts read cswap's local cache (cheap)
 DEFAULT_CODEX_POLL = 10
 TICK_MS = 1000
+# How often to re-read which account cswap has active, so the live poll and the
+# "active" badge follow account switches instead of sticking to the startup one.
+ACTIVE_CHECK_S = 2.0
 
 # Snapshot age past which the status line is amber-flagged as stale. Codex only
 # writes usage to its logs while it is actively running, so an idle Codex leaves
@@ -285,11 +289,113 @@ def read_claude_oauth() -> dict:
     return oauth
 
 
-def fetch_claude_usage() -> dict:
-    oauth = read_claude_oauth()
-    token = oauth["accessToken"]
-    sub = oauth.get("subscriptionType")
+def claude_swap_backup_root() -> Path:
+    """cswap's backup root (Windows legacy layout)."""
+    return Path.home() / ".claude-swap-backup"
 
+
+def read_claude_accounts() -> list[dict]:
+    """Accounts cswap knows about, in order, each ``{slot, email, active}``.
+
+    Pure parse of ``sequence.json``. Returns ``[]`` when cswap is not set up,
+    which the app treats as single-account mode (just the active login).
+    """
+    seq = claude_swap_backup_root() / "sequence.json"
+    try:
+        data = json.loads(seq.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    accounts = data.get("accounts")
+    if not isinstance(accounts, dict) or not accounts:
+        return []
+    active = data.get("activeAccountNumber")
+    order = data.get("sequence")
+    if not isinstance(order, list):
+        order = sorted(accounts.keys(), key=lambda x: str(x))
+    out: list[dict] = []
+    for slot in order:
+        info = accounts.get(str(slot))
+        if not isinstance(info, dict):
+            continue
+        out.append({
+            "slot": int(slot),
+            "email": info.get("email") or f"account {slot}",
+            "active": active is not None and int(slot) == int(active),
+        })
+    return out
+
+
+def read_claude_active_slot() -> int | None:
+    """The slot cswap currently has active, re-read live from sequence.json.
+
+    Read on every poll cycle (not just at startup) so the widget follows account
+    switches: the active login is a live, direct poll; the rest read cswap's
+    cache. Returns ``None`` when cswap is absent or the file is momentarily
+    unreadable, and the caller then keeps the last known active account.
+    """
+    seq = claude_swap_backup_root() / "sequence.json"
+    try:
+        data = json.loads(seq.read_text(encoding="utf-8"))
+        return int(data["activeAccountNumber"])
+    except Exception:
+        return None
+
+
+def build_windows_from_cswap(lg: dict) -> list[dict]:
+    """Parse cswap's normalized usage snapshot into window dicts.
+
+    cswap stores each account's numbers as ``five_hour``/``seven_day`` (each with
+    a ``pct``) and a ``scoped`` list of per-model limits (e.g. Fable). It already
+    did the token refresh and fetch, so we only read the result.
+    """
+    windows: list[dict] = []
+    fh = lg.get("five_hour")
+    if isinstance(fh, dict) and fh.get("pct") is not None:
+        windows.append({"name": "5-hour", "pct": float(fh["pct"]),
+                        "reset_dt": parse_reset(fh.get("resets_at")),
+                        "window_s": FIVE_HOUR_S})
+    sd = lg.get("seven_day")
+    if isinstance(sd, dict) and sd.get("pct") is not None:
+        windows.append({"name": "Weekly", "pct": float(sd["pct"]),
+                        "reset_dt": parse_reset(sd.get("resets_at")),
+                        "window_s": SEVEN_DAY_S})
+    for m in lg.get("scoped") or []:
+        if isinstance(m, dict) and m.get("name") and m.get("pct") is not None:
+            windows.append({"name": str(m["name"]), "pct": float(m["pct"]),
+                            "reset_dt": parse_reset(m.get("resets_at")),
+                            "window_s": SEVEN_DAY_S})
+    return windows
+
+
+def read_account_cached_usage(account: dict) -> dict:
+    """Usage for a non-active account, from cswap's own cache.
+
+    cswap refreshes each account's token and writes the numbers to
+    ``cache/usage.json`` whenever it runs. Reading that keeps the widget from
+    ever touching another account's token: those go stale between switches, and
+    refreshing one ourselves could invalidate the copy cswap/Claude Code rely on.
+    """
+    path = claude_swap_backup_root() / "cache" / "usage.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        raise UsageError("nodata", "Run cswap to load usage")
+    row = (data.get("accounts") or {}).get(str(account["slot"]))
+    if not isinstance(row, dict) or row.get("email") != account["email"]:
+        raise UsageError("nodata", "Run cswap to load usage")
+    lg = row.get("lastGood")
+    windows = build_windows_from_cswap(lg) if isinstance(lg, dict) else []
+    if not windows:
+        if row.get("lastError"):
+            raise UsageError("stale", "cswap could not fetch this account")
+        raise UsageError("nodata", "Run cswap to load usage")
+    fetched = row.get("fetchedAt")
+    at = datetime.fromtimestamp(fetched, tz=timezone.utc) if fetched else None
+    return {"windows": windows, "sub": None, "at": at}
+
+
+def fetch_usage_with_token(token: str, sub) -> dict:
+    """Call the Anthropic usage endpoint with a specific OAuth token."""
     req = urllib.request.Request(
         USAGE_URL,
         headers={
@@ -321,6 +427,12 @@ def fetch_claude_usage() -> dict:
         raise UsageError("network", f"{e}")
 
     return {"windows": build_claude_windows(raw), "sub": sub, "at": now_utc()}
+
+
+def fetch_claude_usage() -> dict:
+    """Usage for the active Claude Code login (a live, direct poll)."""
+    oauth = read_claude_oauth()
+    return fetch_usage_with_token(oauth["accessToken"], oauth.get("subscriptionType"))
 
 
 def build_claude_windows(raw: dict) -> list[dict]:
@@ -960,49 +1072,107 @@ class Row:
 
 
 class Section:
-    """A titled group with a colored dot, a status line, and a pool of rows."""
+    """A titled group with a colored dot, a status line, and a pool of rows.
 
-    def __init__(self, parent, s, fonts, dot_color, title, max_rows=4):
+    Optionally collapsible: clicking the header hides the bars while the header
+    (label, active badge, plan/age) stays visible. Optionally marks the active
+    account with a badge.
+    """
+
+    def __init__(self, parent, s, fonts, dot_color, title, max_rows=4,
+                 collapsible=False, active=False, collapsed=False, on_toggle=None):
         self.px = lambda n: int(round(n * s))
+        self._on_toggle = on_toggle
+        self._collapsed = bool(collapsed)
+        self._has_message = False
         self.container = tk.Frame(parent, bg=COL["bg"])
         self.container.pack(fill="x", padx=self.px(12), pady=(self.px(4), 0))
 
-        header = tk.Frame(self.container, bg=COL["bg"])
-        header.pack(fill="x")
-        dot = tk.Canvas(header, width=self.px(9), height=self.px(9),
+        self.header = tk.Frame(self.container, bg=COL["bg"])
+        self.header.pack(fill="x")
+        self.chevron = None
+        if collapsible:
+            self.chevron = tk.Label(self.header, bg=COL["bg"], fg=COL["dim"],
+                                    font=fonts["status"], cursor="hand2")
+            self.chevron.pack(side="left", padx=(0, self.px(3)))
+        dot = tk.Canvas(self.header, width=self.px(9), height=self.px(9),
                         bg=COL["bg"], highlightthickness=0, bd=0)
         d = self.px(8)
         dot.create_oval(1, 1, d, d, fill=dot_color, outline="")
         dot.pack(side="left", pady=(0, self.px(1)))
-        tk.Label(header, text=title, bg=COL["bg"], fg=COL["text"],
-                 font=fonts["header"]).pack(side="left", padx=(self.px(6), 0))
-        self.status = tk.Label(header, text="", bg=COL["bg"], fg=COL["faint"],
+        self.title_label = tk.Label(self.header, text=title, bg=COL["bg"],
+                                    fg=COL["text"], font=fonts["header"])
+        self.title_label.pack(side="left", padx=(self.px(6), 0))
+        # "active" badge marks the account cswap currently has active. Created
+        # once and packed/unpacked by set_active so it can follow live switches.
+        self.active_badge = tk.Label(self.header, text="active", bg=COL["bg"],
+                                     fg=COL["green"], font=fonts["status"])
+        self._active = False
+        self.set_active(active)
+        self.status = tk.Label(self.header, text="", bg=COL["bg"], fg=COL["faint"],
                                font=fonts["status"], anchor="e")
         self.status.pack(side="right")
 
-        body = tk.Frame(self.container, bg=COL["bg"])
-        body.pack(fill="x", pady=(self.px(2), 0))
-        body.columnconfigure(0, weight=1)
-        self.rows = [Row(body, s, fonts, i) for i in range(max_rows)]
-
+        self.body = tk.Frame(self.container, bg=COL["bg"])
+        self.body.columnconfigure(0, weight=1)
+        self.rows = [Row(self.body, s, fonts, i) for i in range(max_rows)]
         self.message = tk.Label(self.container, text="", bg=COL["bg"],
                                 fg=COL["dim"], font=fonts["status"], anchor="w")
 
+        if collapsible:
+            self.header.bind("<Button-1>", self._toggle_evt)
+            for w in self.header.winfo_children():
+                w.bind("<Button-1>", self._toggle_evt)
+        self._relayout()
+
+    def set_active(self, active: bool):
+        """Show or hide the green 'active' badge (idempotent)."""
+        active = bool(active)
+        if active == self._active:
+            return
+        self._active = active
+        if active:
+            self.active_badge.pack(side="left", padx=(self.px(5), 0),
+                                   after=self.title_label)
+        else:
+            self.active_badge.pack_forget()
+
+    def _toggle_evt(self, _e=None):
+        self._collapsed = not self._collapsed
+        self._relayout()
+        if self._on_toggle:
+            self._on_toggle(self._collapsed)
+
+    def _relayout(self):
+        if self.chevron is not None:
+            self.chevron.config(text="▸" if self._collapsed else "▾")
+        if self._collapsed:
+            self.body.pack_forget()
+            self.message.pack_forget()
+            return
+        self.body.pack(fill="x", pady=(self.px(2), 0))
+        if self._has_message:
+            self.message.pack(fill="x", pady=(self.px(1), self.px(2)))
+        else:
+            self.message.pack_forget()
+
     def show_windows(self, windows: list[dict], status: str, status_color: str = None):
-        self.message.pack_forget()
+        self._has_message = False
         self.status.config(text=status, fg=status_color or COL["faint"])
         for i, row in enumerate(self.rows):
             if i < len(windows):
                 row.update(windows[i])
             else:
                 row.hide()
+        self._relayout()
 
     def show_message(self, text: str, status: str = "", color: str = None):
+        self._has_message = True
         self.status.config(text=status)
         for row in self.rows:
             row.hide()
         self.message.config(text=text, fg=color or COL["dim"])
-        self.message.pack(fill="x", pady=(self.px(1), self.px(2)))
+        self._relayout()
 
 
 # --------------------------------------------------------------------------- #
@@ -1053,23 +1223,57 @@ class App(tk.Tk):
         self.outer = outer
 
         self._build_titlebar(outer)
-        self.claude_section = Section(outer, s, self.fonts, COL["claude"],
-                                      "CLAUDE CODE", max_rows=5)
+
+        # Claude accounts. cswap (if present) gives all of them; otherwise a
+        # single synthetic active account keeps the standalone behavior.
+        self.alt_poll = int(self.cfg.get("alt_poll", DEFAULT_ALT_POLL))
+        self.accounts = read_claude_accounts()
+        self._single = not self.accounts
+        if self._single:
+            self.accounts = [{"slot": 0, "email": None, "active": True}]
+        # Which slot is active is re-read live by the worker (accounts can be
+        # switched while we run); this is just the starting value.
+        self.active_slot = next(
+            (a["slot"] for a in self.accounts if a["active"]),
+            self.accounts[0]["slot"],
+        )
+        collapsed_cfg = self.cfg.get("collapsed")
+        if not isinstance(collapsed_cfg, dict):
+            collapsed_cfg = {}
+
+        self.account_sections = {}
+        for i, acct in enumerate(self.accounts):
+            if i > 0:
+                self._divider(outer)
+            title = "CLAUDE CODE" if self._single else acct["email"]
+            key = acct["email"] or "claude"
+            self.account_sections[acct["slot"]] = Section(
+                outer, s, self.fonts, COL["claude"], title, max_rows=5,
+                collapsible=not self._single, active=acct["active"],
+                collapsed=bool(collapsed_cfg.get(key)),
+                on_toggle=(lambda c, k=key: self._toggle_collapsed(k, c)),
+            )
+
         self._divider(outer)
-        self.codex_section = Section(outer, s, self.fonts, COL["codex"],
-                                     "CODEX", max_rows=3)
+        self.codex_section = Section(
+            outer, s, self.fonts, COL["codex"], "CODEX", max_rows=3,
+            collapsible=True, collapsed=bool(collapsed_cfg.get("codex")),
+            on_toggle=(lambda c: self._toggle_collapsed("codex", c)),
+        )
         tk.Frame(outer, bg=COL["bg"], height=self.px(8)).pack(fill="x")
 
         # Shared state written by the worker thread, read by the UI tick.
         self.lock = threading.Lock()
-        self.claude_state = {"data": None, "err": None}
+        # Per-account Claude state + adaptive cadence (the 429 policy runs per
+        # token, in monotonic time; each account has its own rate budget).
+        self.claude_state = {a["slot"]: {"data": None, "err": None} for a in self.accounts}
+        self.claude_poll_state = {
+            a["slot"]: {"interval": float(self.claude_poll), "last_429": None, "next": 0.0}
+            for a in self.accounts
+        }
         self.codex_state = {"data": None, "err": None}
         self._stop = threading.Event()
         self._force = threading.Event()
-        # Adaptive Claude cadence: the current interval (grown/decayed by the
-        # 429 policy) and when this token last 429'd, both in monotonic time.
-        self._claude_interval = float(self.claude_poll)
-        self._last_429_at = None
         self._last_tip = None
         self._last_meter = None
 
@@ -1248,46 +1452,84 @@ class App(tk.Tk):
         self._force.set()
 
     def _worker_loop(self):
-        next_claude = 0.0
         next_codex = 0.0
+        next_active_check = 0.0
         while not self._stop.is_set():
-            forced = self._force.is_set()
-            if forced:
+            if self._force.is_set():
                 self._force.clear()
-                next_claude = next_codex = 0.0
+                for ps in self.claude_poll_state.values():
+                    ps["next"] = 0.0
+                next_codex = 0.0
             t = time.monotonic()
 
-            if t >= next_claude:
-                had_429 = False
-                retry_after = None
-                try:
-                    data = fetch_claude_usage()
+            # Follow cswap account switches: re-read which slot is active so the
+            # live poll (and the badge) move with it. On a change, re-poll every
+            # account now so the new active goes live and the old one drops to
+            # its cache immediately.
+            if not self._single and t >= next_active_check:
+                next_active_check = t + ACTIVE_CHECK_S
+                cur = read_claude_active_slot()
+                if cur is not None and cur != self.active_slot:
                     with self.lock:
-                        self.claude_state = {"data": data, "err": None}
-                except UsageError as e:
-                    with self.lock:
-                        self.claude_state["err"] = e
-                    if e.kind == "ratelimit":
-                        had_429 = True
-                        retry_after = getattr(e, "retry_after", None)
-                except Exception as e:
-                    with self.lock:
-                        self.claude_state["err"] = UsageError("error", str(e))
-                if had_429:
-                    self._last_429_at = t
-                recent_429 = (
-                    self._last_429_at is not None
-                    and (t - self._last_429_at) < RECENT_429_WINDOW
-                )
-                self._claude_interval = plan_claude_interval(
-                    base_poll=self.claude_poll,
-                    prev_interval=self._claude_interval,
-                    had_429=had_429,
-                    retry_after=retry_after,
-                    recent_429=recent_429,
-                )
-                next_claude = t + self._claude_interval
+                        self.active_slot = cur
+                    for ps in self.claude_poll_state.values():
+                        ps["next"] = 0.0
 
+            for acct in self.accounts:
+                slot = acct["slot"]
+                ps = self.claude_poll_state[slot]
+                if t < ps["next"]:
+                    continue
+                if slot == self.active_slot or self._single:
+                    # Active account: a live, direct poll (Claude Code keeps this
+                    # token fresh) with the 429 recovery policy.
+                    had_429 = False
+                    retry_after = None
+                    try:
+                        data = fetch_claude_usage()
+                        with self.lock:
+                            self.claude_state[slot] = {"data": data, "err": None}
+                    except UsageError as e:
+                        with self.lock:
+                            self.claude_state[slot]["err"] = e
+                        if e.kind == "ratelimit":
+                            had_429 = True
+                            retry_after = getattr(e, "retry_after", None)
+                    except Exception as e:
+                        with self.lock:
+                            self.claude_state[slot]["err"] = UsageError("error", str(e))
+                    if had_429:
+                        ps["last_429"] = t
+                    recent_429 = (
+                        ps["last_429"] is not None
+                        and (t - ps["last_429"]) < RECENT_429_WINDOW
+                    )
+                    ps["interval"] = plan_claude_interval(
+                        base_poll=self.claude_poll,
+                        prev_interval=ps["interval"],
+                        had_429=had_429,
+                        retry_after=retry_after,
+                        recent_429=recent_429,
+                    )
+                    ps["next"] = t + ps["interval"]
+                else:
+                    # Non-active account: read cswap's already-refreshed cached
+                    # numbers (cheap local file; never touches this token).
+                    try:
+                        data = read_account_cached_usage(acct)
+                        with self.lock:
+                            self.claude_state[slot] = {"data": data, "err": None}
+                    except UsageError as e:
+                        with self.lock:
+                            self.claude_state[slot]["err"] = e
+                    except Exception as e:
+                        with self.lock:
+                            self.claude_state[slot]["err"] = UsageError("error", str(e))
+                    ps["next"] = t + self.alt_poll
+                if self._stop.is_set():
+                    return
+
+            t = time.monotonic()
             if t >= next_codex:
                 try:
                     data = fetch_codex_usage()
@@ -1340,11 +1582,26 @@ class App(tk.Tk):
         else:
             section.show_message("Loading...", "", COL["faint"])
 
+    def _toggle_collapsed(self, key, collapsed):
+        c = self.cfg.get("collapsed")
+        if not isinstance(c, dict):
+            c = {}
+        c[key] = bool(collapsed)
+        self.cfg["collapsed"] = c
+        save_config(self.cfg)
+        # Refit the window height to the new content, keeping its position.
+        self.update_idletasks()
+        self.geometry(f"+{self.winfo_x()}+{self.winfo_y()}")
+
     def _tick(self):
         with self.lock:
-            claude = dict(self.claude_state)
+            claude = {slot: dict(st) for slot, st in self.claude_state.items()}
             codex = dict(self.codex_state)
-        self._render_section(self.claude_section, claude, "claude")
+        for acct in self.accounts:
+            section = self.account_sections[acct["slot"]]
+            if not self._single:
+                section.set_active(acct["slot"] == self.active_slot)
+            self._render_section(section, claude.get(acct["slot"], {}), "claude")
         self._render_section(self.codex_section, codex, "codex")
         if self.tray is not None:
             tip = self._tooltip_text(claude, codex)
@@ -1357,9 +1614,19 @@ class App(tk.Tk):
                 self.tray.set_meter(rows)
         self.after(TICK_MS, self._tick)
 
+    def _active_claude_state(self, claude):
+        """State of the active account (fallback: any account that has data)."""
+        for acct in self.accounts:
+            if acct["slot"] == self.active_slot and acct["slot"] in claude:
+                return claude[acct["slot"]]
+        for st in claude.values():
+            if (st.get("data") or {}).get("windows"):
+                return st
+        return next(iter(claude.values()), {})
+
     def _meter_rows(self, claude, codex):
-        """Tray icon rows: Claude Weekly % on top, Codex Weekly % below (each
-        falling back to its worst window when no weekly one is reported)."""
+        """Tray icon rows: the active account's Weekly % over Codex's Weekly %
+        (each falling back to its worst window when no weekly one is reported)."""
         def one(state):
             win = pick_meter_window((state.get("data") or {}).get("windows") or [])
             if win is not None:
@@ -1367,17 +1634,32 @@ class App(tk.Tk):
                 text = "100" if pct >= 99.5 else str(int(round(pct)))
                 return (text, hex_to_rgb(bar_color(pct)))
             return ("--", hex_to_rgb(COL["faint"]))
-        return [one(claude), one(codex)]
+        return [one(self._active_claude_state(claude)), one(codex)]
 
     def _tooltip_text(self, claude, codex) -> str:
-        def line(prefix, state):
-            data = state.get("data")
-            if data and data.get("windows"):
-                parts = [f"{w['name']} {w['pct']:.0f}%" for w in data["windows"]]
-                return f"{prefix}: " + "  ".join(parts)
-            err = state.get("err")
-            return f"{prefix}: {err.message}" if err else f"{prefix}: ..."
-        return line("Claude", claude) + "\n" + line("Codex", codex)
+        lines = []
+        for acct in self.accounts:
+            st = claude.get(acct["slot"], {})
+            win = pick_meter_window((st.get("data") or {}).get("windows") or [])
+            if self._single:
+                label = "Claude"
+            else:
+                label = (acct["email"] or "Claude").split("@")[0]
+                if acct["slot"] == self.active_slot:
+                    label += "*"
+            if win is not None:
+                lines.append(f"{label}: {win['pct']:.0f}%")
+            else:
+                err = st.get("err")
+                lines.append(f"{label}: {err.message if err else '...'}")
+        data = codex.get("data")
+        if data and data.get("windows"):
+            parts = [f"{w['name']} {w['pct']:.0f}%" for w in data["windows"]]
+            lines.append("Codex: " + "  ".join(parts))
+        else:
+            err = codex.get("err")
+            lines.append(f"Codex: {err.message if err else '...'}")
+        return "\n".join(lines)
 
     def _quit(self):
         self._save_geometry()
