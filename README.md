@@ -140,10 +140,11 @@ far may trigger rate-limit backoff.
 While it runs, the app also writes what it shows to
 `%APPDATA%\UsageMonitor\usage.json`, so another local tool (an agent dashboard,
 a status bar) can show the same numbers without polling Anthropic itself and
-eating into the same request budget. The file holds only percentages, reset
-times, plan names and fetch times, plus a fixed error code when a fetch failed:
-never a token, an account email or an error message. Claude accounts are named
-by their cswap slot (0 without cswap).
+eating into the same request budget. The file holds percentages, reset times,
+plan names and fetch times, a fixed error code when a fetch failed, and each
+Claude account's cswap slot and email, so a dashboard can label the account as
+the app does: never a token or an error message. Without cswap the one account
+is slot 0 and has no email.
 
 It is replaced in one step when the numbers change and at least once a minute
 (`written_at`), so a reader can tell whether the app is still running. Set

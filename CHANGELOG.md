@@ -10,9 +10,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - The numbers the app shows are now also written to
   `%APPDATA%\UsageMonitor\usage.json`, so another local tool can show them
-  without polling Anthropic itself and sharing the same request budget. Numbers
-  only: never a token, an account email or an error message. Set `share_usage`
-  to `false` in `config.json` to turn it off.
+  without polling Anthropic itself and sharing the same request budget: the
+  numbers, plus each Claude account's email as cswap lists it so a dashboard can
+  label the account; never a token or an error message. Set `share_usage` to
+  `false` in `config.json` to turn it off.
 
 ### Fixed
 

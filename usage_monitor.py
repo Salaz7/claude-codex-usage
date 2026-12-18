@@ -645,19 +645,32 @@ def _snapshot_entry(state: dict, plan_key: str) -> dict:
     }
 
 
+def _shared_email(value) -> str | None:
+    """An account's email as cswap lists it, to label the account; None for
+    anything else (the "account N" placeholder, odd or overlong text)."""
+    if not isinstance(value, str) or len(value) > 254 or value.count("@") != 1:
+        return None
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
+        return None
+    local, domain = value.split("@")
+    return value if local and "." in domain.strip(".") else None
+
+
 def build_snapshot(accounts: list[dict], active_slot, claude_state: dict,
                    codex_state: dict) -> dict:
     """What other local tools may read (pure: no IO, no time stamp).
 
-    Only percentages, reset times, plans and fetch times: never a token, an
-    account email or an error message. Claude accounts are named by their cswap
-    slot (0 when cswap is not set up).
+    Percentages, reset times, plans and fetch times, and each Claude account's
+    cswap slot and email so a dashboard can label it as this app does: never a
+    token or an error message. Without cswap the one account is slot 0 and has
+    no email.
     """
     return {
         "format": SNAPSHOT_FORMAT,
         "app": APP_NAME,
         "claude": [
             {"slot": a["slot"], "active": a["slot"] == active_slot,
+             "email": _shared_email(a.get("email")),
              **_snapshot_entry(claude_state.get(a["slot"]) or {}, "sub")}
             for a in accounts
         ],

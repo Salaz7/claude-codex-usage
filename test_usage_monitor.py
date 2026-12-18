@@ -620,12 +620,14 @@ class TestSnapshot(unittest.TestCase):
         codex = {"data": None, "err": um.UsageError("nodata", "No Codex usage recorded yet")}
         return claude, codex
 
-    def test_numbers_only_never_emails_or_messages(self):
+    def test_numbers_and_emails_never_messages(self):
         claude, codex = self._states()
         snap = um.build_snapshot(self.ACCOUNTS, 2, claude, codex)
         text = json.dumps(snap)
-        for word in ("example.com", "person", "Offline", "someone", "key=abc", "recorded"):
+        for word in ("Offline", "someone", "key=abc", "recorded"):
             self.assertNotIn(word, text)
+        self.assertEqual([a["email"] for a in snap["claude"]],
+                         ["first.person@example.com", "second.person@example.com"])
         self.assertEqual(snap["format"], um.SNAPSHOT_FORMAT)
         first, second = snap["claude"]
         self.assertEqual((first["slot"], first["active"], first["plan"], first["error"]), (1, False, None, None))
@@ -640,8 +642,15 @@ class TestSnapshot(unittest.TestCase):
     def test_single_account_mode(self):
         snap = um.build_snapshot([{"slot": 0, "email": None, "active": True}], 0,
                                  {0: {"data": None, "err": None}}, {"data": None, "err": None})
-        self.assertEqual(snap["claude"], [{"slot": 0, "active": True, "plan": None, "at": None,
-                                           "windows": [], "error": None}])
+        self.assertEqual(snap["claude"], [{"slot": 0, "active": True, "email": None, "plan": None,
+                                           "at": None, "windows": [], "error": None}])
+
+    def test_only_real_emails_are_shared(self):
+        odd = ["account 3", "two@at@example.com", "a b@example.com", "x@localhost", "@example.com",
+               "line\nbreak@example.com", "x" * 250 + "@example.com", None, 7]
+        accounts = [{"slot": i + 1, "email": e, "active": False} for i, e in enumerate(odd)]
+        snap = um.build_snapshot(accounts, None, {}, {"data": None, "err": None})
+        self.assertEqual([a["email"] for a in snap["claude"]], [None] * len(odd))
 
     def test_write_replaces_the_whole_file(self):
         with tempfile.TemporaryDirectory() as d:

@@ -16,10 +16,10 @@ change, or store your credentials:
 - No credential is ever logged, copied, cached, or uploaded. The only network
   call the app makes is the single Anthropic usage request above.
 - The app writes two files of its own, both in `%APPDATA%\UsageMonitor\`:
-  `config.json` (window position and settings) and `usage.json` (the numbers it
-  shows, for other local tools: percentages, reset times, plan names and fetch
-  times; never a token, an account email or an error message). Set
-  `share_usage` to `false` to stop the second.
+  `config.json` (window position and settings) and `usage.json` (what it shows,
+  for other local tools: percentages, reset times, plan names, fetch times and
+  each Claude account's email as cswap lists it; never a token or an error
+  message). Set `share_usage` to `false` to stop the second.
 
 If you build the binary yourself with `.\build.ps1`, or run from source, you can
 confirm all of this against the single-file source in `usage_monitor.py`.
