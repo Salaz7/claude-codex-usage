@@ -6,6 +6,22 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- The numbers the app shows are now also written to
+  `%APPDATA%\UsageMonitor\usage.json`, so another local tool can show them
+  without polling Anthropic itself and sharing the same request budget. Numbers
+  only: never a token, an account email or an error message. Set `share_usage`
+  to `false` in `config.json` to turn it off.
+
+### Fixed
+
+- Claude accounts added to or removed from cswap while the app is running now
+  show up (or go away) within a few seconds, no restart needed. The account
+  list was read only at startup, so a new account got no section, and when it
+  was also the active one, nothing polled it live and the tray icon showed
+  another account's number.
+
 ## [1.0.3] - 2026-09-21
 
 ### Fixed

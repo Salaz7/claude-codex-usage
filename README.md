@@ -130,9 +130,24 @@ A small config file lives at
 | `claude_poll` | seconds between Claude usage fetches      | `180`   |
 | `codex_poll`  | seconds between Codex reads               | `10`    |
 | `start_hidden`| start minimized to the tray on launch    | `false` |
+| `share_usage` | write the shared numbers file (below)    | `true`  |
 
 Edit the file and restart the app to change polling. Lowering `claude_poll` too
 far may trigger rate-limit backoff.
+
+## Sharing the numbers with other tools
+
+While it runs, the app also writes what it shows to
+`%APPDATA%\UsageMonitor\usage.json`, so another local tool (an agent dashboard,
+a status bar) can show the same numbers without polling Anthropic itself and
+eating into the same request budget. The file holds only percentages, reset
+times, plan names and fetch times, plus a fixed error code when a fetch failed:
+never a token, an account email or an error message. Claude accounts are named
+by their cswap slot (0 without cswap).
+
+It is replaced in one step when the numbers change and at least once a minute
+(`written_at`), so a reader can tell whether the app is still running. Set
+`share_usage` to `false` to turn it off.
 
 ## Rebuild after editing
 

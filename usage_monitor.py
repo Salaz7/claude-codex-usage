@@ -62,14 +62,24 @@ DEFAULT_CLAUDE_POLL = 180
 DEFAULT_ALT_POLL = 30  # non-active accounts read cswap's local cache (cheap)
 DEFAULT_CODEX_POLL = 10
 TICK_MS = 1000
-# How often to re-read which account cswap has active, so the live poll and the
-# "active" badge follow account switches instead of sticking to the startup one.
-ACTIVE_CHECK_S = 2.0
+# How often to re-read cswap's account list, so accounts added or removed while
+# we run get their own section, and the live poll and the "active" badge follow
+# account switches, instead of sticking to the accounts seen at startup.
+ACCOUNTS_CHECK_S = 2.0
 
 # Snapshot age past which the status line is amber-flagged as stale. Codex only
 # writes usage to its logs while it is actively running, so an idle Codex leaves
 # the last value showing; this makes that visible instead of looking current.
 STALE_AFTER_S = 3600
+
+# The numbers are also shared with other local tools (an agent dashboard, a
+# status bar) through a small file next to config.json, so those tools never
+# poll Anthropic themselves and never eat into this app's request budget. It is
+# written when the numbers change and at least this often, so a reader can tell
+# the app is running. "share_usage": false in config.json turns it off.
+SNAPSHOT_FORMAT = 1
+SNAPSHOT_HEARTBEAT_S = 60.0
+SNAPSHOT_RETRY_S = 30.0       # wait after a failed write before trying again
 
 # 429 recovery for the usage endpoint. Because the budget is a sliding hour and
 # retrying near the server's deadline tends to re-block, a 429 makes us hold the
@@ -294,51 +304,81 @@ def claude_swap_backup_root() -> Path:
     return Path.home() / ".claude-swap-backup"
 
 
+def _as_int(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def read_claude_accounts() -> list[dict]:
     """Accounts cswap knows about, in order, each ``{slot, email, active}``.
 
-    Pure parse of ``sequence.json``. Returns ``[]`` when cswap is not set up,
-    which the app treats as single-account mode (just the active login).
+    Pure parse of ``sequence.json``. Returns ``[]`` when cswap is not set up or
+    the file is momentarily unreadable, which the app treats as single-account
+    mode at startup (just the active login). It is re-read live while the app
+    runs, so it never raises: malformed or duplicate entries are skipped.
     """
     seq = claude_swap_backup_root() / "sequence.json"
     try:
         data = json.loads(seq.read_text(encoding="utf-8"))
     except Exception:
         return []
-    accounts = data.get("accounts")
+    accounts = data.get("accounts") if isinstance(data, dict) else None
     if not isinstance(accounts, dict) or not accounts:
         return []
-    active = data.get("activeAccountNumber")
+    active = _as_int(data.get("activeAccountNumber"))
     order = data.get("sequence")
     if not isinstance(order, list):
         order = sorted(accounts.keys(), key=lambda x: str(x))
     out: list[dict] = []
+    seen: set[int] = set()
     for slot in order:
+        n = _as_int(slot)
         info = accounts.get(str(slot))
-        if not isinstance(info, dict):
+        if n is None or n in seen or not isinstance(info, dict):
             continue
+        seen.add(n)
         out.append({
-            "slot": int(slot),
+            "slot": n,
             "email": info.get("email") or f"account {slot}",
-            "active": active is not None and int(slot) == int(active),
+            "active": n == active,
         })
     return out
 
 
-def read_claude_active_slot() -> int | None:
-    """The slot cswap currently has active, re-read live from sequence.json.
+def active_slot_of(accounts: list[dict]) -> int | None:
+    """The slot marked active in a cswap account list, or None when none is.
 
-    Read on every poll cycle (not just at startup) so the widget follows account
-    switches: the active login is a live, direct poll; the rest read cswap's
-    cache. Returns ``None`` when cswap is absent or the file is momentarily
-    unreadable, and the caller then keeps the last known active account.
+    ``None`` (cswap absent, the file unreadable, or no account active) tells the
+    caller to keep the last known active account.
     """
-    seq = claude_swap_backup_root() / "sequence.json"
-    try:
-        data = json.loads(seq.read_text(encoding="utf-8"))
-        return int(data["activeAccountNumber"])
-    except Exception:
-        return None
+    return next((a["slot"] for a in accounts if a.get("active")), None)
+
+
+def account_roster_key(accounts: list[dict]) -> tuple:
+    """Identity of an account list: order, slots and emails, not which is active.
+
+    The UI rebuilds its account sections only when this changes; a plain
+    account switch just moves the "active" badge.
+    """
+    return tuple((a["slot"], a["email"]) for a in accounts)
+
+
+def carry_slot_state(old: list[dict], new: list[dict], states: dict, fresh) -> dict:
+    """Per-slot state for a new account list, carried over from the old one.
+
+    An account whose slot and email are unchanged keeps its state (its last
+    numbers and its 429 cadence); a new account, or a slot cswap re-used for a
+    different email, starts from ``fresh()``; accounts no longer listed drop.
+    """
+    known = {(a["slot"], a["email"]) for a in old}
+    return {
+        a["slot"]: (states[a["slot"]]
+                    if (a["slot"], a["email"]) in known and a["slot"] in states
+                    else fresh())
+        for a in new
+    }
 
 
 def build_windows_from_cswap(lg: dict) -> list[dict]:
@@ -568,6 +608,80 @@ def fetch_codex_usage() -> dict:
     windows.sort(key=lambda x: x["window_s"] or 0)
     plan = best_rl.get("plan_type")
     return {"windows": windows, "plan": plan, "at": best_ts}
+
+
+# --------------------------------------------------------------------------- #
+# Shared snapshot (numbers only, for other local tools)
+# --------------------------------------------------------------------------- #
+
+def snapshot_path() -> Path:
+    """The shared numbers file, next to config.json."""
+    return config_path().parent / "usage.json"
+
+
+def _iso(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _snapshot_entry(state: dict, plan_key: str) -> dict:
+    """One service's (or one account's) numbers. An error travels as its fixed
+    kind only, never as its message text."""
+    data = state.get("data") or {}
+    err = state.get("err")
+    plan = data.get(plan_key)
+    windows = [{
+        "name": str(w.get("name") or ""),
+        "pct": round(float(w.get("pct") or 0.0), 2),
+        "resets_at": _iso(w.get("reset_dt")),
+        "window_s": w.get("window_s"),
+    } for w in data.get("windows") or []]
+    return {
+        "plan": plan if isinstance(plan, str) else None,
+        "at": _iso(data.get("at")),
+        "windows": windows,
+        "error": err.kind if isinstance(err, UsageError) else None,
+    }
+
+
+def build_snapshot(accounts: list[dict], active_slot, claude_state: dict,
+                   codex_state: dict) -> dict:
+    """What other local tools may read (pure: no IO, no time stamp).
+
+    Only percentages, reset times, plans and fetch times: never a token, an
+    account email or an error message. Claude accounts are named by their cswap
+    slot (0 when cswap is not set up).
+    """
+    return {
+        "format": SNAPSHOT_FORMAT,
+        "app": APP_NAME,
+        "claude": [
+            {"slot": a["slot"], "active": a["slot"] == active_slot,
+             **_snapshot_entry(claude_state.get(a["slot"]) or {}, "sub")}
+            for a in accounts
+        ],
+        "codex": _snapshot_entry(codex_state, "plan"),
+    }
+
+
+def write_snapshot(path: Path, snap: dict) -> bool:
+    """Replace the file in one step, so a reader never sees half of it.
+
+    Best effort: returns False on any failure instead of raising.
+    """
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(snap, indent=1, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -1225,7 +1339,9 @@ class App(tk.Tk):
         self._build_titlebar(outer)
 
         # Claude accounts. cswap (if present) gives all of them; otherwise a
-        # single synthetic active account keeps the standalone behavior.
+        # single synthetic active account keeps the standalone behavior. The
+        # worker re-reads cswap's list while we run, so accounts added or
+        # removed later get their sections without a restart.
         self.alt_poll = int(self.cfg.get("alt_poll", DEFAULT_ALT_POLL))
         self.accounts = read_claude_accounts()
         self._single = not self.accounts
@@ -1237,27 +1353,17 @@ class App(tk.Tk):
             (a["slot"] for a in self.accounts if a["active"]),
             self.accounts[0]["slot"],
         )
-        collapsed_cfg = self.cfg.get("collapsed")
-        if not isinstance(collapsed_cfg, dict):
-            collapsed_cfg = {}
 
-        self.account_sections = {}
-        for i, acct in enumerate(self.accounts):
-            if i > 0:
-                self._divider(outer)
-            title = "CLAUDE CODE" if self._single else acct["email"]
-            key = acct["email"] or "claude"
-            self.account_sections[acct["slot"]] = Section(
-                outer, s, self.fonts, COL["claude"], title, max_rows=5,
-                collapsible=not self._single, active=acct["active"],
-                collapsed=bool(collapsed_cfg.get(key)),
-                on_toggle=(lambda c, k=key: self._toggle_collapsed(k, c)),
-            )
+        # The Claude sections get a frame of their own so they can be rebuilt
+        # in place, above the Codex section, when cswap's account list changes.
+        self.claude_box = tk.Frame(outer, bg=COL["bg"])
+        self.claude_box.pack(fill="x")
+        self._build_claude_sections()
 
         self._divider(outer)
         self.codex_section = Section(
             outer, s, self.fonts, COL["codex"], "CODEX", max_rows=3,
-            collapsible=True, collapsed=bool(collapsed_cfg.get("codex")),
+            collapsible=True, collapsed=bool(self._collapsed_cfg().get("codex")),
             on_toggle=(lambda c: self._toggle_collapsed("codex", c)),
         )
         tk.Frame(outer, bg=COL["bg"], height=self.px(8)).pack(fill="x")
@@ -1267,11 +1373,17 @@ class App(tk.Tk):
         # Per-account Claude state + adaptive cadence (the 429 policy runs per
         # token, in monotonic time; each account has its own rate budget).
         self.claude_state = {a["slot"]: {"data": None, "err": None} for a in self.accounts}
-        self.claude_poll_state = {
-            a["slot"]: {"interval": float(self.claude_poll), "last_429": None, "next": 0.0}
-            for a in self.accounts
-        }
+        self.claude_poll_state = {a["slot"]: self._new_poll_state() for a in self.accounts}
+        # A changed cswap account list, handed from the worker to the UI tick,
+        # which rebuilds the sections on the main thread (Tk is not thread-safe).
+        self._pending_accounts = None
         self.codex_state = {"data": None, "err": None}
+        # The shared numbers file (see SNAPSHOT_FORMAT), written by the worker.
+        self._share = bool(self.cfg.get("share_usage", True))
+        self._snap_path = snapshot_path()
+        self._snap_body = None
+        self._snap_at = 0.0
+        self._snap_retry_at = 0.0
         self._stop = threading.Event()
         self._force = threading.Event()
         self._last_tip = None
@@ -1352,6 +1464,35 @@ class App(tk.Tk):
     def _divider(self, parent):
         tk.Frame(parent, bg=COL["border"], height=1).pack(
             fill="x", padx=self.px(12), pady=(self.px(6), self.px(2)))
+
+    def _collapsed_cfg(self) -> dict:
+        c = self.cfg.get("collapsed")
+        return c if isinstance(c, dict) else {}
+
+    def _build_claude_sections(self):
+        """(Re)build one section per Claude account, in cswap's order."""
+        for w in self.claude_box.winfo_children():
+            w.destroy()
+        collapsed_cfg = self._collapsed_cfg()
+        self.account_sections = {}
+        for i, acct in enumerate(self.accounts):
+            if i > 0:
+                self._divider(self.claude_box)
+            title = "CLAUDE CODE" if self._single else acct["email"]
+            key = acct["email"] or "claude"
+            self.account_sections[acct["slot"]] = Section(
+                self.claude_box, self.s, self.fonts, COL["claude"], title, max_rows=5,
+                collapsible=not self._single, active=acct["active"],
+                collapsed=bool(collapsed_cfg.get(key)),
+                on_toggle=(lambda c, k=key: self._toggle_collapsed(k, c)),
+            )
+
+    def _apply_accounts(self, accounts: list[dict]):
+        """Show a changed cswap account list (main thread only)."""
+        self.accounts = accounts
+        self._single = False
+        self._build_claude_sections()
+        self._refit()
 
     def _refresh_pin(self):
         on = bool(self.attributes("-topmost"))
@@ -1451,9 +1592,51 @@ class App(tk.Tk):
     def refresh_now(self):
         self._force.set()
 
+    def _new_poll_state(self) -> dict:
+        return {"interval": float(self.claude_poll), "last_429": None, "next": 0.0}
+
+    def _adopt_accounts(self, old: list[dict], new: list[dict]):
+        """Move the worker onto a changed cswap account list (worker thread).
+
+        Unchanged accounts keep their numbers and poll cadence; new ones start
+        empty and are polled right away. The UI rebuilds its sections from
+        ``_pending_accounts`` on its next tick.
+        """
+        self.claude_poll_state = carry_slot_state(
+            old, new, self.claude_poll_state, self._new_poll_state)
+        with self.lock:
+            self.claude_state = carry_slot_state(
+                old, new, self.claude_state, lambda: {"data": None, "err": None})
+            self._pending_accounts = new
+
+    def _share_snapshot(self, accounts: list[dict]):
+        """Write the shared numbers file when the numbers change, and at least
+        once a minute (worker thread). A failed write waits a little, then
+        tries again."""
+        t = time.monotonic()
+        if t < self._snap_retry_at:
+            return
+        with self.lock:
+            claude = {slot: dict(st) for slot, st in self.claude_state.items()}
+            codex = dict(self.codex_state)
+            active = self.active_slot
+        snap = build_snapshot(accounts, active, claude, codex)
+        body = json.dumps(snap, sort_keys=True)
+        if body == self._snap_body and t - self._snap_at < SNAPSHOT_HEARTBEAT_S:
+            return
+        snap["written_at"] = _iso(now_utc())
+        if write_snapshot(self._snap_path, snap):
+            self._snap_body = body
+            self._snap_at = t
+        else:
+            self._snap_retry_at = t + SNAPSHOT_RETRY_S
+
     def _worker_loop(self):
+        # The worker polls from its own copy of the account list, so the UI
+        # thread can keep rendering the old one until it rebuilds.
+        accounts = list(self.accounts)
         next_codex = 0.0
-        next_active_check = 0.0
+        next_accounts_check = 0.0
         while not self._stop.is_set():
             if self._force.is_set():
                 self._force.clear()
@@ -1462,25 +1645,32 @@ class App(tk.Tk):
                 next_codex = 0.0
             t = time.monotonic()
 
-            # Follow cswap account switches: re-read which slot is active so the
-            # live poll (and the badge) move with it. On a change, re-poll every
+            # Follow cswap: re-read its account list so accounts added or
+            # removed while we run are tracked, and the live poll (and the
+            # badge) move with account switches. On a switch, re-poll every
             # account now so the new active goes live and the old one drops to
-            # its cache immediately.
-            if not self._single and t >= next_active_check:
-                next_active_check = t + ACTIVE_CHECK_S
-                cur = read_claude_active_slot()
+            # its cache immediately. An empty read (cswap absent, or the file
+            # mid-write) changes nothing, so the layout never flickers.
+            if t >= next_accounts_check:
+                next_accounts_check = t + ACCOUNTS_CHECK_S
+                latest = read_claude_accounts()
+                if latest and account_roster_key(latest) != account_roster_key(accounts):
+                    self._adopt_accounts(accounts, latest)
+                    accounts = latest
+                cur = active_slot_of(latest)
                 if cur is not None and cur != self.active_slot:
                     with self.lock:
                         self.active_slot = cur
                     for ps in self.claude_poll_state.values():
                         ps["next"] = 0.0
 
-            for acct in self.accounts:
+            for acct in accounts:
                 slot = acct["slot"]
                 ps = self.claude_poll_state[slot]
                 if t < ps["next"]:
                     continue
-                if slot == self.active_slot or self._single:
+                # In single-account mode the one synthetic slot is the active one.
+                if slot == self.active_slot:
                     # Active account: a live, direct poll (Claude Code keeps this
                     # token fresh) with the 429 recovery policy.
                     had_429 = False
@@ -1546,6 +1736,8 @@ class App(tk.Tk):
                 else:
                     next_codex = t + self.codex_poll
 
+            if self._share:
+                self._share_snapshot(accounts)
             self._stop.wait(0.4)
 
     # -- render ------------------------------------------------------------- #
@@ -1583,20 +1775,24 @@ class App(tk.Tk):
             section.show_message("Loading...", "", COL["faint"])
 
     def _toggle_collapsed(self, key, collapsed):
-        c = self.cfg.get("collapsed")
-        if not isinstance(c, dict):
-            c = {}
+        c = self._collapsed_cfg()
         c[key] = bool(collapsed)
         self.cfg["collapsed"] = c
         save_config(self.cfg)
-        # Refit the window height to the new content, keeping its position.
+        self._refit()
+
+    def _refit(self):
+        """Refit the window height to its content, keeping its position."""
         self.update_idletasks()
         self.geometry(f"+{self.winfo_x()}+{self.winfo_y()}")
 
     def _tick(self):
         with self.lock:
+            accounts, self._pending_accounts = self._pending_accounts, None
             claude = {slot: dict(st) for slot, st in self.claude_state.items()}
             codex = dict(self.codex_state)
+        if accounts is not None:
+            self._apply_accounts(accounts)
         for acct in self.accounts:
             section = self.account_sections[acct["slot"]]
             if not self._single:

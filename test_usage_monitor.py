@@ -8,6 +8,8 @@ import os
 import struct
 import sys
 import tempfile
+import threading
+import types
 import unittest
 import urllib.error
 from datetime import timedelta
@@ -272,19 +274,43 @@ class TestAccounts(unittest.TestCase):
         self.assertEqual([a["slot"] for a in accts], [1, 2, 3])
         self.assertEqual([a["active"] for a in accts], [False, False, True])
 
-    def test_active_slot_read_live(self):
-        self._seq({"activeAccountNumber": 1, "sequence": [1, 2, 3],
-                   "accounts": {"1": {"email": "a@x.com"}}})
-        self.assertEqual(um.read_claude_active_slot(), 1)
-        # A switch is picked up on the next read, not frozen at startup.
+    def test_switch_and_added_account_seen_on_next_read(self):
+        self._seq({"activeAccountNumber": 1, "sequence": [1, 2],
+                   "accounts": {"1": {"email": "a@x.com"}, "2": {"email": "b@x.com"}}})
+        before = um.read_claude_accounts()
+        self.assertEqual(um.active_slot_of(before), 1)
+        # cswap adds a third account and makes it active: the next read (the
+        # app re-reads live) has it, so it is tracked rather than frozen out.
         self._seq({"activeAccountNumber": 3, "sequence": [1, 2, 3],
-                   "accounts": {"3": {"email": "c@x.com"}}})
-        self.assertEqual(um.read_claude_active_slot(), 3)
+                   "accounts": {"1": {"email": "a@x.com"}, "2": {"email": "b@x.com"},
+                                "3": {"email": "c@x.com"}}})
+        after = um.read_claude_accounts()
+        self.assertEqual([a["slot"] for a in after], [1, 2, 3])
+        self.assertEqual(um.active_slot_of(after), 3)
+        self.assertNotEqual(um.account_roster_key(before), um.account_roster_key(after))
 
     def test_active_slot_none_when_absent_or_bad(self):
-        self.assertIsNone(um.read_claude_active_slot())
+        self.assertIsNone(um.active_slot_of(um.read_claude_accounts()))
         (self.root / "sequence.json").write_text("{not json", encoding="utf-8")
-        self.assertIsNone(um.read_claude_active_slot())
+        self.assertIsNone(um.active_slot_of(um.read_claude_accounts()))
+        # Active number pointing at no listed account: nothing is active.
+        self._seq({"activeAccountNumber": 9, "sequence": [1],
+                   "accounts": {"1": {"email": "a@x.com"}}})
+        self.assertIsNone(um.active_slot_of(um.read_claude_accounts()))
+
+    def test_malformed_entries_skipped_not_raised(self):
+        # Re-read every couple of seconds by the worker, so bad data must never
+        # raise (that would stop all polling) and must not duplicate a section.
+        self._seq({"activeAccountNumber": "junk", "sequence": [1, "x", 2, 2, 3],
+                   "accounts": {"1": {"email": "a@x.com"}, "x": {"email": "x@x.com"},
+                                "2": {"email": "b@x.com"}, "3": "not-a-dict"}})
+        accts = um.read_claude_accounts()
+        self.assertEqual([a["slot"] for a in accts], [1, 2])
+        self.assertEqual([a["active"] for a in accts], [False, False])
+
+    def test_non_object_json_is_empty(self):
+        (self.root / "sequence.json").write_text("[1, 2]", encoding="utf-8")
+        self.assertEqual(um.read_claude_accounts(), [])
 
     def _cache(self, obj):
         cache = self.root / "cache"
@@ -322,6 +348,51 @@ class TestAccounts(unittest.TestCase):
             "lastGood": {"seven_day": {"pct": 70.0}}}}})
         with self.assertRaises(um.UsageError):
             um.read_account_cached_usage({"slot": 2, "email": "b@x.com", "active": False})
+
+
+class TestAccountRoster(unittest.TestCase):
+    """Following cswap's account list while running (pure helpers)."""
+
+    A = {"slot": 1, "email": "a@x.com", "active": True}
+    B = {"slot": 2, "email": "b@x.com", "active": False}
+    C = {"slot": 3, "email": "c@x.com", "active": False}
+
+    def test_key_ignores_switches(self):
+        switched = [dict(self.A, active=False), dict(self.B, active=True)]
+        self.assertEqual(um.account_roster_key([self.A, self.B]),
+                         um.account_roster_key(switched))
+
+    def test_key_changes_on_add_remove_reorder(self):
+        base = um.account_roster_key([self.A, self.B])
+        self.assertNotEqual(base, um.account_roster_key([self.A, self.B, self.C]))
+        self.assertNotEqual(base, um.account_roster_key([self.A]))
+        self.assertNotEqual(base, um.account_roster_key([self.B, self.A]))
+
+    def test_carry_keeps_unchanged_and_adds_fresh(self):
+        sa, sb = {"data": "a"}, {"data": "b"}
+        out = um.carry_slot_state([self.A, self.B], [self.A, self.B, self.C],
+                                  {1: sa, 2: sb}, lambda: {"data": None})
+        self.assertIs(out[1], sa)        # same object: numbers and cadence kept
+        self.assertIs(out[2], sb)
+        self.assertEqual(out[3], {"data": None})
+
+    def test_carry_drops_removed(self):
+        out = um.carry_slot_state([self.A, self.B], [self.A], {1: {}, 2: {}}, dict)
+        self.assertEqual(list(out), [1])
+
+    def test_carry_resets_reused_slot(self):
+        # cswap re-used slot 2 for a different login: never show the old numbers.
+        other = {"slot": 2, "email": "z@x.com", "active": False}
+        out = um.carry_slot_state([self.B], [other], {2: {"data": "b"}},
+                                  lambda: {"data": None})
+        self.assertEqual(out[2], {"data": None})
+
+    def test_carry_from_single_mode(self):
+        # cswap set up while running: the synthetic slot 0 gives way to real ones.
+        single = {"slot": 0, "email": None, "active": True}
+        out = um.carry_slot_state([single], [self.A, self.B], {0: {"data": "s"}},
+                                  lambda: {"data": None})
+        self.assertEqual(sorted(out), [1, 2])
 
 
 class TestReadClaudeOauth(unittest.TestCase):
@@ -522,6 +593,119 @@ class TestCodex(unittest.TestCase):
         out = um.fetch_codex_usage()
         self.assertEqual(len(out["windows"]), 1)
         self.assertEqual(out["windows"][0]["name"], "Weekly")
+
+
+# --------------------------------------------------------------------------- #
+# Shared snapshot
+# --------------------------------------------------------------------------- #
+
+class TestSnapshot(unittest.TestCase):
+    ACCOUNTS = [
+        {"slot": 1, "email": "first.person@example.com", "active": False},
+        {"slot": 2, "email": "second.person@example.com", "active": True},
+    ]
+
+    def _states(self):
+        reset = um.parse_reset("2026-09-20T12:00:00Z")
+        at = um.parse_reset("2026-09-20T10:00:00Z")
+        claude = {
+            1: {"data": {"windows": [{"name": "Weekly", "pct": 34.567, "reset_dt": reset,
+                                       "window_s": um.SEVEN_DAY_S}],
+                         "sub": None, "at": at}, "err": None},
+            2: {"data": {"windows": [{"name": "5-hour", "pct": 62.0, "reset_dt": reset,
+                                       "window_s": um.FIVE_HOUR_S}],
+                         "sub": "max", "at": at},
+                "err": um.UsageError("network", "Offline at C:/Users/someone key=abc")},
+        }
+        codex = {"data": None, "err": um.UsageError("nodata", "No Codex usage recorded yet")}
+        return claude, codex
+
+    def test_numbers_only_never_emails_or_messages(self):
+        claude, codex = self._states()
+        snap = um.build_snapshot(self.ACCOUNTS, 2, claude, codex)
+        text = json.dumps(snap)
+        for word in ("example.com", "person", "Offline", "someone", "key=abc", "recorded"):
+            self.assertNotIn(word, text)
+        self.assertEqual(snap["format"], um.SNAPSHOT_FORMAT)
+        first, second = snap["claude"]
+        self.assertEqual((first["slot"], first["active"], first["plan"], first["error"]), (1, False, None, None))
+        self.assertEqual((second["slot"], second["active"], second["plan"], second["error"]),
+                         (2, True, "max", "network"))
+        self.assertEqual(first["windows"], [{"name": "Weekly", "pct": 34.57,
+                                             "resets_at": "2026-09-20T12:00:00Z",
+                                             "window_s": um.SEVEN_DAY_S}])
+        self.assertEqual(second["at"], "2026-09-20T10:00:00Z")
+        self.assertEqual(snap["codex"], {"plan": None, "at": None, "windows": [], "error": "nodata"})
+
+    def test_single_account_mode(self):
+        snap = um.build_snapshot([{"slot": 0, "email": None, "active": True}], 0,
+                                 {0: {"data": None, "err": None}}, {"data": None, "err": None})
+        self.assertEqual(snap["claude"], [{"slot": 0, "active": True, "plan": None, "at": None,
+                                           "windows": [], "error": None}])
+
+    def test_write_replaces_the_whole_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "sub" / "usage.json"
+            self.assertTrue(um.write_snapshot(p, {"format": 1, "n": 1}))
+            self.assertTrue(um.write_snapshot(p, {"format": 1, "n": 2}))
+            self.assertEqual(json.loads(p.read_text(encoding="utf-8"))["n"], 2)
+            self.assertEqual([x.name for x in p.parent.iterdir()], ["usage.json"])
+
+    def test_write_failure_returns_false(self):
+        with tempfile.TemporaryDirectory() as d:
+            blocker = Path(d) / "a-file"
+            blocker.write_text("x", encoding="utf-8")
+            self.assertFalse(um.write_snapshot(blocker / "usage.json", {"format": 1}))
+
+    def test_path_sits_next_to_config(self):
+        with mock.patch.dict(os.environ, {"APPDATA": "C:/somewhere"}):
+            self.assertEqual(um.snapshot_path(), um.config_path().parent / "usage.json")
+
+    def _fake_app(self, d):
+        return types.SimpleNamespace(
+            lock=threading.Lock(), claude_state={0: {"data": None, "err": None}},
+            codex_state={"data": None, "err": None}, active_slot=0,
+            _snap_path=Path(d) / "usage.json", _snap_body=None, _snap_at=0.0, _snap_retry_at=0.0)
+
+    def test_share_writes_on_change_and_heartbeat_only(self):
+        accounts = [{"slot": 0, "email": None, "active": True}]
+        writes = []
+        real = um.write_snapshot
+
+        def spy(path, snap):
+            writes.append(snap)
+            return real(path, snap)
+
+        with tempfile.TemporaryDirectory() as d:
+            app = self._fake_app(d)
+            with mock.patch.object(um, "write_snapshot", spy), \
+                    mock.patch.object(um.time, "monotonic", return_value=1000.0) as mono:
+                um.App._share_snapshot(app, accounts)
+                um.App._share_snapshot(app, accounts)
+                self.assertEqual(len(writes), 1)          # unchanged: no second write
+                app.codex_state = {"data": None, "err": um.UsageError("nodata", "x")}
+                um.App._share_snapshot(app, accounts)
+                self.assertEqual(len(writes), 2)          # changed: written at once
+                mono.return_value = 1000.0 + um.SNAPSHOT_HEARTBEAT_S + 1
+                um.App._share_snapshot(app, accounts)
+                self.assertEqual(len(writes), 3)          # heartbeat
+            saved = json.loads((Path(d) / "usage.json").read_text(encoding="utf-8"))
+            self.assertTrue(saved["written_at"].endswith("Z"))
+            self.assertEqual(saved["codex"]["error"], "nodata")
+
+    def test_failed_write_waits_before_trying_again(self):
+        accounts = [{"slot": 0, "email": None, "active": True}]
+        tries = []
+        with tempfile.TemporaryDirectory() as d:
+            app = self._fake_app(d)
+            with mock.patch.object(um, "write_snapshot", lambda p, s: tries.append(1) or False), \
+                    mock.patch.object(um.time, "monotonic", return_value=500.0) as mono:
+                um.App._share_snapshot(app, accounts)
+                um.App._share_snapshot(app, accounts)
+                self.assertEqual(len(tries), 1)
+                mono.return_value = 500.0 + um.SNAPSHOT_RETRY_S + 1
+                um.App._share_snapshot(app, accounts)
+                self.assertEqual(len(tries), 2)
 
 
 # --------------------------------------------------------------------------- #
